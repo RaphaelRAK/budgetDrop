@@ -6,19 +6,6 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 BudgetDrop is a mobile-first PWA for digital envelope budgeting (French UI). Users set a monthly income, create named envelopes with allocated amounts, and log expenses quickly. No bank connections or CSV imports.
 
-## Prerequisites
-
-Before running the app, create a Firebase project at console.firebase.google.com with Firestore and Authentication (Email/Password + Google) enabled, then create `.env.local`:
-
-```
-NEXT_PUBLIC_FIREBASE_API_KEY=...
-NEXT_PUBLIC_FIREBASE_AUTH_DOMAIN=...
-NEXT_PUBLIC_FIREBASE_PROJECT_ID=...
-NEXT_PUBLIC_FIREBASE_STORAGE_BUCKET=...
-NEXT_PUBLIC_FIREBASE_MESSAGING_SENDER_ID=...
-NEXT_PUBLIC_FIREBASE_APP_ID=...
-```
-
 ## Commands
 
 ```bash
@@ -32,41 +19,54 @@ npm start          # Start production server
 
 ### Tech Stack
 - **Next.js 14** (App Router)
-- **Firebase**: Firestore (realtime data) + Authentication (email/password + Google)
-- **Tailwind CSS** with custom design tokens
+- **Zustand** for all app state (single store in `lib/store.ts`)
+- **Tailwind CSS** with custom design tokens (no CSS modules)
 - **shadcn/ui** component base
-- **Zustand** for optimistic UI state
 - **date-fns** for date handling
-- **Vercel** for deployment
+- **Firebase** SDK present but only partially wired up (see Store Modes below)
+
+### Store Modes (`lib/store.ts`)
+
+The entire app runs through a single Zustand store (`useBudgetStore`) with three modes:
+
+| Mode | Description |
+|------|-------------|
+| `demo` | Default on first visit. Pre-populated with `lib/demo-data.ts`. Changes tracked via `changeCount`. |
+| `local` | User saved data. Persists to `localStorage` key `budgetdrop_v1`. |
+| `firebase` | Prepared in types but not yet active in the store. |
+
+**Data flow on load**: `BudgetProvider` (`providers/BudgetProvider.tsx`) runs once on mount — checks `budgetdrop_version` in localStorage (current: `2`) to handle migrations, then calls `loadFromLocal()`. If no saved data exists, the app stays in demo mode.
+
+**Demo → Local transition**: `DemoBanner` appears after the first change in demo mode. Clicking "Sauvegarder" calls `saveToLocal()`, which writes to localStorage and switches mode to `local`.
 
 ### App Structure
 
 ```
 app/
-  (auth)/sign-in, sign-up     → Unauthenticated routes
-  (app)/                      → AuthGuard-protected routes with BottomNav + FAB
-    page.tsx                  → Dashboard (main view)
-    envelopes/[id]/           → Envelope detail
-    transactions/             → Full history with month picker
-    settings/                 → Profile, currency, new month
+  (auth)/sign-in, sign-up     → Auth routes (exist, not currently enforced)
+  (app)/                      → Main app routes wrapped in BudgetProvider
+    layout.tsx                → Wraps children with BudgetProvider, BottomNav, FAB, DemoBanner
+    page.tsx                  → Dashboard
+    envelopes/                → Envelope list and [id] detail
+    transactions/             → Full transaction history with month filter
+    settings/                 → Profile, currency, income
     onboarding/               → First-launch wizard
 lib/
-  firebase.ts                 → Firebase init, exports `auth` and `db`
-  auth-context.tsx            → AuthContext: user, loading, sign-in/out methods
-  firestore.ts                → All typed Firestore helper functions
-hooks/
-  useEnvelopes.ts             → onSnapshot listener for /envelopes
-  useTransactions.ts          → onSnapshot listener for /transactions (current month)
-  useBudget.ts                → Current month budget document
+  store.ts                    → Single Zustand store: all CRUD, mode management, serialisation
+  types.ts                    → All TypeScript interfaces (Envelope, Transaction, Budget, etc.)
+  demo-data.ts                → Seed data for demo mode
+  firebase.ts                 → Firebase init (exports `auth` and `db`, not yet used by store)
+  firestore.ts                → Firestore helper functions (prepared, not yet called by store)
+  storage.ts                  → LocalStorage helpers
+providers/
+  BudgetProvider.tsx          → Handles localStorage hydration on mount + version migration
 components/
   QuickAddSheet.tsx           → Core feature: bottom sheet for fast expense entry
-  EnvelopeCard.tsx, TransactionRow.tsx, BottomNav.tsx, Header.tsx
+  DemoBanner.tsx              → Sticky bar above BottomNav prompting demo users to save
   ui/                         → shadcn/ui components
-public/
-  manifest.json, sw.js        → PWA config
 ```
 
-### Firestore Data Model
+### Firestore Data Model (prepared, not yet active)
 
 All data is scoped under `/users/{userId}/`:
 
@@ -74,25 +74,17 @@ All data is scoped under `/users/{userId}/`:
 /users/{userId}                         → name, currency (default "EUR"), createdAt
 /users/{userId}/envelopes/{id}          → name, icon (emoji), color, allocated, sortOrder, isActive, createdAt
 /users/{userId}/budgets/{YYYY-MM}       → totalIncome, month, year, createdAt
-/users/{userId}/transactions/{id}       → envelopeId, envelopeName (denormalized), envelopeIcon (denormalized),
+/users/{userId}/transactions/{id}       → envelopeId, envelopeName, envelopeIcon (denormalized),
                                            amount, label, note?, month ("YYYY-MM"), transactedAt, createdAt
 ```
 
-Required Firestore indexes:
-- `transactions`: `userId + month + transactedAt (desc)`
-- `transactions`: `userId + envelopeId + month`
-
-Security rules: users can only read/write their own data (`request.auth.uid == userId`).
-
 ### Key Behaviors
 
+- **Envelope remaining** = `allocated − sum(transactions for that envelope)`
+- **Available** = `totalIncome − sum(all transactions)`
 - **Month key format**: `"YYYY-MM"` (e.g., `"2026-04"`)
-- **Envelope remaining** = `allocated − sum(transactions for envelope this month)`
-- **Available** = `totalIncome − sum(all transactions this month)`
-- **Optimistic UI** in QuickAddSheet: update Zustand immediately, write to Firestore in background
-- **Onboarding**: detect first launch by checking if `/users/{userId}` doc exists; 3-step wizard
-- **New month**: copies active envelopes, creates new budget doc; past transactions stay in history
-- **Envelope states**: Normal (<80% spent) → blue; Warning (80–100%) → orange; Danger (>100%) → red with negative remaining
+- **Envelope states**: Normal (<80% spent) → blue; Warning (80–100%) → orange; Danger (>100%) → red
+- **Store version**: `STORE_VERSION = 2` in BudgetProvider. Increment this to wipe old localStorage data on next load.
 
 ### Design System
 
@@ -107,7 +99,7 @@ Security rules: users can only read/write their own data (`request.auth.uid == u
 - No drop shadows — use borders (`0.5px #E2E8F0`) and background color differences only
 - All transitions: 200ms ease
 - Bottom nav: fixed, 60px height, 4 items (Home, Enveloppes, Historique, Réglages)
-- FAB: fixed bottom-right (80px, 20px), 56×56px, border-radius 18px, bg `#1B4FD8`
+- FAB: fixed, 56×56px, border-radius 18px, bg `#1B4FD8`; positioned above DemoBanner + BottomNav
 - Primary buttons: full width, 52px height, border-radius 28px
 - Inputs: bg `#F1F5F9`, no border, border-radius 14px, focus ring 2px `#1B4FD8`
 - Skeleton loaders: `#F1F5F9` animated pulse (never blank white during loading)
